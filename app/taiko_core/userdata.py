@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS plays (
     mods        INTEGER NOT NULL,
     accuracy    REAL NOT NULL,           -- 0..1
     played_at   TEXT,
-    label       TEXT                     -- 'Artist - Title [Version]' for display
+    label       TEXT,                    -- 'Artist - Title [Version]' for display
+    misses      INTEGER                  -- NULL: entered before miss counts existed (not used for the skill)
 );
 CREATE TABLE IF NOT EXISTS skill_estimates (
     estimate_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -32,12 +33,21 @@ CREATE TABLE IF NOT EXISTS skill_estimates (
 """
 
 
+def _check_misses(misses):
+    if misses is not None and (int(misses) != misses or misses < 0):
+        raise ValueError("the miss count must be a whole number, 0 or more")
+
+
 class UserData:
     def __init__(self, folder):
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.folder / "user.db", check_same_thread=False)
         self.conn.executescript(SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(plays)")}
+        if "misses" not in cols:                 # user.db from before the great/ok/miss model
+            self.conn.execute("ALTER TABLE plays ADD COLUMN misses INTEGER")
+            self.conn.commit()
         self.settings_path = self.folder / "settings.json"
         try:
             self.settings = json.loads(self.settings_path.read_text(encoding="utf-8"))
@@ -59,20 +69,22 @@ class UserData:
 
     # ------------------------------------------------------------------ plays
     def add_play(self, source: str, mods: int, accuracy: float, beatmap_id=None, file_md5=None,
-                 label: str = "", played_at: str | None = None) -> int:
+                 label: str = "", played_at: str | None = None, misses: int | None = None) -> int:
         if not 0.0 <= accuracy <= 1.0:
             raise ValueError("accuracy must be between 0 and 1")
+        _check_misses(misses)
         pos = self.conn.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM plays").fetchone()[0]
         cur = self.conn.execute(
-            "INSERT INTO plays (position, source, beatmap_id, file_md5, mods, accuracy, played_at, label) "
-            "VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO plays (position, source, beatmap_id, file_md5, mods, accuracy, played_at, label, misses) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             (pos, source, beatmap_id, file_md5, int(mods), float(accuracy),
-             played_at or time.strftime("%Y-%m-%d %H:%M:%S"), label))
+             played_at or time.strftime("%Y-%m-%d %H:%M:%S"), label, None if misses is None else int(misses)))
         self.conn.commit()
         return cur.lastrowid
 
     def plays(self, newest_first: bool = False, limit: int | None = None) -> list[dict]:
-        cols = ["play_id", "position", "source", "beatmap_id", "file_md5", "mods", "accuracy", "played_at", "label"]
+        cols = ["play_id", "position", "source", "beatmap_id", "file_md5", "mods", "accuracy", "played_at", "label",
+                "misses"]
         order = "DESC" if newest_first else "ASC"
         sql = f"SELECT {', '.join(cols)} FROM plays ORDER BY position {order}"
         rows = self.conn.execute(sql + (f" LIMIT {int(limit)}" if limit else "")).fetchall()
@@ -82,7 +94,11 @@ class UserData:
         """The n most recent plays, oldest first."""
         return list(reversed(self.plays(newest_first=True, limit=n)))
 
-    def update_play(self, play_id: int, accuracy: float | None = None, mods: int | None = None):
+    def update_play(self, play_id: int, accuracy: float | None = None, mods: int | None = None,
+                    misses: int | None = None):
+        if misses is not None:
+            _check_misses(misses)
+            self.conn.execute("UPDATE plays SET misses = ? WHERE play_id = ?", (int(misses), play_id))
         if accuracy is not None:
             if not 0.0 <= accuracy <= 1.0:
                 raise ValueError("accuracy must be between 0 and 1")
@@ -94,6 +110,9 @@ class UserData:
     def delete_plays(self, play_ids):
         self.conn.executemany("DELETE FROM plays WHERE play_id = ?", [(int(p),) for p in play_ids])
         self.conn.commit()
+
+    def count_plays_without_misses(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM plays WHERE misses IS NULL").fetchone()[0]
 
     def count_plays(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM plays").fetchone()[0]

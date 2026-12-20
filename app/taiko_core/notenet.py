@@ -1,12 +1,14 @@
 """NumPy forward pass of the note-difficulty subnet (difficulty_nn ObjectDifficultySubnet).
 
-No PyTorch needed: weights come from the expansion pack's note_net.npz (written
-by builder/build_expansion_pack.py, checked there against the PyTorch model).
+No PyTorch needed: weights come from the importer pack's note_net.npz (written
+by builder/build_importer_pack.py, checked there against the PyTorch model).
 
 Input: normalized note features, (B, n, 38) float32 -- B mod combinations of the
-same chart (same note count). Output: slope (B, n, 5) >= 0 and bias (B, n, 5).
-The per-note confidence weight W_j is computed by the net but not returned
-(the app doesn't use it).
+same chart (same note count). Output: one skill.NoteParams per combination, from the
+great/ok/miss head: slope_a, slope_b (n, 5) >= 0 and bias_a, bias_b (n,). The per-note
+confidence weight W_j is computed by the net but not returned (the app doesn't use it).
+Importer packs of the old accuracy-only model (no "judgments" in their config) are
+refused (OutdatedModel).
 
 The attention is causal with a fixed window: note i sees notes i-window+1 .. i,
 exactly like the training code, so charts are processed one at a time without
@@ -18,6 +20,8 @@ import json
 import math
 
 import numpy as np
+
+from .skill import NoteParams
 
 _ERF_P = 0.3275911
 _ERF_A = (0.254829592, -0.284496736, 1.421413741, -1.453152027, 1.061405429)
@@ -48,6 +52,10 @@ def softplus(x: np.ndarray) -> np.ndarray:
     return np.logaddexp(0.0, x)
 
 
+class OutdatedModel(ValueError):
+    pass
+
+
 class NoteNet:
     """Loaded from note_net.npz. Keys: torch state-dict names of object_subnet
     (prefix stripped), plus 'config_json' (window, num_heads, num_layers, skill_dim,
@@ -57,6 +65,8 @@ class NoteNet:
         with np.load(path, allow_pickle=False) as z:
             self.cfg = json.loads(str(z["config_json"]))
             self.p = {k: z[k].astype(np.float32) for k in z.files if k != "config_json"}
+        if not self.cfg.get("judgments"):
+            raise OutdatedModel("this importer pack is for the old accuracy-only model; install the current one")
         self.window = int(self.cfg["window"])
         self.heads = int(self.cfg["num_heads"])
         self.layers = int(self.cfg["num_layers"])
@@ -106,14 +116,14 @@ class NoteNet:
         out = (attn @ vh).transpose(0, 1, 3, 2, 4).reshape(b, nb * w, h)[:, :n]
         return self._linear(out, prefix + ".out_proj")
 
-    def forward(self, features: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """features (B, n, 38) normalized -> (slope (B, n, 5), bias (B, n, 5)), float32."""
+    def forward(self, features: np.ndarray) -> list[NoteParams]:
+        """features (B, n, 38) normalized -> B NoteParams (float32)."""
         x = np.asarray(features, np.float32)
         if x.ndim == 2:
             x = x[None]
         if x.shape[1] == 0:
-            z = np.zeros((x.shape[0], 0, self.skill_dim), np.float32)
-            return z, z.copy()
+            z, zb = np.zeros((0, self.skill_dim), np.float32), np.zeros(0, np.float32)
+            return [NoteParams(z, z.copy(), zb, zb.copy()) for _ in range(x.shape[0])]
         p = self.p
         x = self._linear(x, "input_proj")
         for i in range(self.layers):
@@ -125,6 +135,8 @@ class NoteNet:
         x = layer_norm(x, p["final_norm.weight"], p["final_norm.bias"])
         out = self._linear(gelu(self._linear(x, "head.0")), "head.2")
         d = self.skill_dim
-        slope = softplus(out[..., :d]).astype(np.float32)
-        bias = out[..., d:2 * d].astype(np.float32)
-        return slope, bias
+        slope_a = softplus(out[..., :d]).astype(np.float32)               # same layout as the PyTorch head:
+        slope_b = softplus(out[..., d:2 * d]).astype(np.float32)          # slope_a, slope_b, bias_a, bias_b, weight
+        bias_a = out[..., 2 * d].astype(np.float32)
+        bias_b = out[..., 2 * d + 1].astype(np.float32)
+        return [NoteParams(slope_a[j], slope_b[j], bias_a[j], bias_b[j]) for j in range(x.shape[0])]

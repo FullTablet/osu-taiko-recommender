@@ -1,18 +1,29 @@
-"""Installed packages (base / expansion), versions, and downloads from GitHub.
+"""Installed packages, versions, and downloads from GitHub.
 
-Package zip layout (written by builder/make_release.py):
-    base:       manifest.json, charts.sqlite, skill_quantiles.json
-    expansion:  manifest.json, note_net.npz
-manifest.json: {"package", "version", "model_id", "pipeline_version", "created",
-                "files": {name: {"size", "sha256"}}}
+Packages (model_format 3, 2026-11-30):
+    core           charts.sqlite (the ranked charts' list and metadata, no per-note values) and
+                   skill_quantiles.json. Required for everything else.
+    mods_<LABEL>   one per mod combination, all 36 (mods_NM, mods_HD, ..., mods_HDHRHTFL; the
+                   common ones, NM HD HR DT HDHR HDDT HT EZ, are ticked by default in the
+                   downloader): variants.sqlite, that combination's per-note values for every
+                   ranked chart (same chart ids as the core).
+    importer       note_net.npz: the note subnet in NumPy, for importing .osu/.osz files into
+                   the player's own chart database (was the "expansion pack").
+A mod pack or the importer pack is used only if its model_id matches the core's (and, for mod
+packs, its version too: chart ids belong to one core build).
+
+manifest.json: {"package": kind, "version", "model_id", "pipeline_version", "model_format",
+                "created", "files": {name: {"size", "sha256"}}, ["mods": int]}
+model_format 3 = great/ok/miss model + this layout. Older packages (2: one "base" package +
+"expansion"; 1: accuracy-only model) count as not installed; their folders can be deleted
+(obsolete_packages()).
 
 versions.json (a release asset; the app reads the one of the LATEST release via
 https://github.com/<repo>/releases/latest/download/versions.json):
-    {"format": 1,
-     "app":       {"version", "url"},
-     "base":      {"version", "model_id", "pipeline_version", "size", "sha256",
-                   "parts": [{"url", "size", "sha256"}, ...]},
-     "expansion": {... same ...}}
+    {"format": 2,
+     "app":      {"version", "url"},
+     "packages": {kind: {"version", "model_id", "pipeline_version", "model_format", "size",
+                         "sha256", "parts": [{"url", "size", "sha256"}, ...]}, ...}}
 Large zips are split into parts (GitHub's per-asset limit is 2 GiB); the app
 downloads the parts, joins them and checks every hash.
 """
@@ -32,16 +43,68 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from .mods import COMMON_MODS, PACK_MODS, mods_label
+
 APP_NAME = "osu!taiko recommender"
-PACKAGE_FILES = {"base": ["charts.sqlite", "skill_quantiles.json"], "expansion": ["note_net.npz"]}
+CORE = "core"
+IMPORTER = "importer"
+MOD_PREFIX = "mods_"
+OBSOLETE_KINDS = ("base", "expansion")          # folders of the previous layout (model_format <= 2)
 USER_AGENT = "osu-taiko-recommender"
 ATTRIBUTION = "chart data and statistics derived from osu! data (data.ppy.sh)"
 TOKEN_ENV = "OTR_GITHUB_TOKEN"            # developer use: download from a private repository
+TEST_RELEASE_ENV = "OTR_TEST_RELEASE"     # developer use (with the token): a release by tag, drafts included
 API_BASE = os.environ.get("OTR_GITHUB_API", "https://api.github.com")
+
+
+MODEL_FORMAT = 3                          # great/ok/miss model + core / mod packs / importer layout
 
 
 class PackageError(Exception):
     pass
+
+
+def mod_kind(mods: int) -> str:
+    """Package kind of a mod combination: 72 -> 'mods_HDDT'."""
+    return MOD_PREFIX + mods_label(mods)
+
+
+MOD_KINDS = {mod_kind(m): m for m in PACK_MODS}          # all 36, common ones first
+COMMON_KINDS = [mod_kind(m) for m in COMMON_MODS]
+
+
+def kind_mods(kind: str) -> int | None:
+    return MOD_KINDS.get(kind)
+
+
+def all_kinds() -> list[str]:
+    """Every package kind, in the order the downloader lists them."""
+    return [CORE] + list(MOD_KINDS) + [IMPORTER]
+
+
+def package_files(kind: str) -> list[str]:
+    if kind == CORE:
+        return ["charts.sqlite", "skill_quantiles.json"]
+    if kind == IMPORTER:
+        return ["note_net.npz"]
+    if kind in MOD_KINDS:
+        return ["variants.sqlite"]
+    raise PackageError(f"unknown package kind {kind!r}")
+
+
+def package_title(kind: str) -> str:
+    if kind == CORE:
+        return "core (chart list + skill table)"
+    if kind == IMPORTER:
+        return "importer pack (import your own .osu/.osz files)"
+    return f"{mods_label(MOD_KINDS[kind])} charts"
+
+
+def is_current_format(manifest: dict) -> bool:
+    try:
+        return int(manifest.get("model_format", 1)) == MODEL_FORMAT
+    except (TypeError, ValueError):
+        return False
 
 
 def app_root() -> Path:
@@ -81,9 +144,24 @@ def read_manifest(kind: str) -> dict | None:
         m = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if all((package_dir(kind) / f).exists() for f in PACKAGE_FILES[kind]):
+    if all((package_dir(kind) / f).exists() for f in package_files(kind)):
         return m
     return None
+
+
+def obsolete_packages() -> list[tuple[Path, int]]:
+    """(folder, size in bytes) of installed packages of the previous layout."""
+    out = []
+    for kind in OBSOLETE_KINDS:
+        d = package_dir(kind)
+        if d.is_dir():
+            out.append((d, sum(f.stat().st_size for f in d.rglob("*") if f.is_file())))
+    return out
+
+
+def delete_obsolete():
+    for d, _ in obsolete_packages():
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def version_tuple(v: str) -> tuple:
@@ -105,10 +183,25 @@ def sha256_file(path, chunk=1 << 20) -> str:
 
 
 # --------------------------------------------------------------------------- install
-def install_zip(zip_path, kind: str, expected_model_id: str | None = None, progress=None) -> dict:
-    """Validate and install a package zip. Returns its manifest."""
-    if kind not in PACKAGE_FILES:
-        raise PackageError(f"unknown package kind {kind!r}")
+def zip_kind(zip_path) -> str:
+    """The package kind a zip contains (from its manifest)."""
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            kind = json.loads(z.read("manifest.json")).get("package")
+    except (KeyError, ValueError, zipfile.BadZipFile, OSError):
+        raise PackageError(f"not an {APP_NAME} package (no readable manifest.json)") from None
+    if kind in OBSOLETE_KINDS:
+        raise PackageError("this package is for an older version of the app (single base / expansion pack)")
+    package_files(kind)                                       # raises for unknown kinds
+    return kind
+
+
+def install_zip(zip_path, kind: str | None = None, expected_model_id: str | None = None, progress=None) -> dict:
+    """Validate and install a package zip (kind read from its manifest when not given).
+    Returns its manifest."""
+    if kind is None:
+        kind = zip_kind(zip_path)
+    package_files(kind)
     dest = package_dir(kind)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=f".{kind}_", dir=dest.parent))
@@ -132,7 +225,10 @@ def install_zip(zip_path, kind: str, expected_model_id: str | None = None, progr
                 raise PackageError(f"{name} is damaged (checksum mismatch); download it again")
             if progress:
                 progress(0.5 + 0.5 * (i + 1) / len(manifest["files"]))
-        missing = [f for f in PACKAGE_FILES[kind] if f not in manifest["files"]]
+        if not is_current_format(manifest):
+            raise PackageError("this package is for a different version of the app's model "
+                               "(update the app, or download the current package)")
+        missing = [f for f in package_files(kind) if f not in manifest["files"]]
         if missing:
             raise PackageError(f"package lacks {missing}")
         if expected_model_id and manifest.get("model_id") != expected_model_id:
@@ -222,6 +318,16 @@ def _token() -> str:
     return os.environ.get(TOKEN_ENV, "").strip()
 
 
+def test_release() -> str:
+    """The release tag set in OTR_TEST_RELEASE, when a token is set too (else ''): the app then
+    reads that release instead of the latest one, even while it's still a draft."""
+    return os.environ.get(TEST_RELEASE_ENV, "").strip() if _token() else ""
+
+
+def test_release_ignored() -> bool:
+    return bool(os.environ.get(TEST_RELEASE_ENV, "").strip()) and not _token()
+
+
 def _open(url: str, timeout: float = 30, accept: str | None = None, auth: bool = False):
     headers = {"User-Agent": USER_AGENT}
     if accept:
@@ -239,17 +345,38 @@ def _api_json(path: str) -> dict:
 _release_cache: dict = {}
 
 
+def find_release(repo: str, tag: str) -> dict:
+    """The release with this tag, drafts included (token mode). GitHub's releases/tags/<tag>
+    endpoint only finds published releases; a draft is only in the release list, which shows
+    drafts to accounts that can push to the repository."""
+    key = (repo, tag)
+    if key not in _release_cache:
+        try:
+            rel = _api_json(f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            rel = None
+            for page in range(1, 11):
+                listed = _api_json(f"/repos/{repo}/releases?per_page=100&page={page}")
+                rel = next((r for r in listed if r.get("tag_name") == tag), None)
+                if rel is not None or len(listed) < 100:
+                    break
+            if rel is None:
+                raise PackageError(f"there's no release {tag} in {repo} (a draft release is only visible with the "
+                                   "token of an account that can push to the repository)") from None
+        _release_cache[key] = rel
+    return _release_cache[key]
+
+
 def _asset_api_url(browser_url: str) -> str:
     """https://github.com/<owner>/<repo>/releases/download/<tag>/<name> -> API asset URL
-    (token mode only)."""
+    (token mode only; works for draft releases too)."""
     parts = urllib.parse.urlsplit(browser_url).path.strip("/").split("/")
     if len(parts) < 6 or parts[2:4] != ["releases", "download"]:
         raise PackageError(f"unexpected download URL {browser_url}")
     owner, repo, tag, name = parts[0], parts[1], urllib.parse.unquote(parts[4]), urllib.parse.unquote(parts[5])
-    key = (owner, repo, tag)
-    if key not in _release_cache:
-        _release_cache[key] = _api_json(f"/repos/{owner}/{repo}/releases/tags/{urllib.parse.quote(tag)}")
-    for asset in _release_cache[key].get("assets", []):
+    for asset in find_release(f"{owner}/{repo}", tag).get("assets", []):
         if asset["name"] == name:
             return asset["url"]
     raise PackageError(f"{name} is not in release {tag}")
@@ -273,12 +400,13 @@ def fetch_versions(repo: str | None = None) -> dict:
     if not repo or "/" not in repo or repo.startswith("OWNER"):
         raise PackageError("no GitHub repository is configured in config.json")
     try:
-        if _token():                                   # private repository (developer testing)
+        if _token():                     # private repository or a draft release (developer testing)
             _release_cache.clear()
-            rel = _api_json(f"/repos/{repo}/releases/latest")
+            tag = test_release()
+            rel = find_release(repo, tag) if tag else _api_json(f"/repos/{repo}/releases/latest")
             asset = next((a for a in rel.get("assets", []) if a["name"] == "versions.json"), None)
             if asset is None:
-                raise PackageError("the latest release has no versions.json")
+                raise PackageError(f"release {tag or rel.get('tag_name', 'latest')} has no versions.json")
             with _open(asset["url"], accept="application/octet-stream", auth=True) as r:
                 return json.loads(r.read().decode("utf-8"))
         with _open(f"https://github.com/{repo}/releases/latest/download/versions.json") as r:
@@ -287,6 +415,33 @@ def fetch_versions(repo: str | None = None) -> dict:
         raise
     except Exception as e:                                                  # noqa: BLE001
         raise PackageError(f"couldn't check for updates: {e}{_hint(e)}") from e
+
+
+def remote_packages(versions: dict) -> dict:
+    """kind -> entry of the packages a versions.json offers (current layout only)."""
+    pk = versions.get("packages") or {}
+    return {k: e for k, e in pk.items() if k in all_kinds() and int(e.get("model_format", 0)) == MODEL_FORMAT}
+
+
+def download_packages(items: list[tuple[str, dict]], progress=None, cancelled=lambda: False) -> list[dict]:
+    """Download and install several packages one after another; progress(fraction, text) covers
+    all of them (weighted by size). A failure stops there (packages already installed stay)."""
+    total = sum(int(e.get("size") or 0) for _, e in items) or 1
+    done, out = 0, []
+    for i, (kind, entry) in enumerate(items):
+        size = int(entry.get("size") or 0)
+        title = package_title(kind)
+
+        def sub(f, text, done=done, size=size, i=i, title=title):
+            if progress:
+                progress((done + f * size) / total, f"{i + 1}/{len(items)}: {title}\n{text}")
+
+        try:
+            out.append(download_package(entry, kind, progress=sub, cancelled=cancelled))
+        except PackageError as e:
+            raise PackageError(f"{title}: {e}") from e
+        done += size
+    return out
 
 
 def download_package(entry: dict, kind: str, progress=None, cancelled=lambda: False) -> dict:

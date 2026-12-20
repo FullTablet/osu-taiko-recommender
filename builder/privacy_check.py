@@ -1,6 +1,6 @@
 r"""Check that nothing private ends up in the published source code or in a release.
 
-    python privacy_check.py                 # repository source + dist\release (+ dist\base, dist\expansion)
+    python privacy_check.py                 # repository source + dist\release (+ the packages in dist\base and dist\importer)
 
 What counts as private:
   * every path and string in builder\local_paths.json ("paths" values and "private_strings"),
@@ -12,17 +12,31 @@ Binary files (chart database, weights) are searched for the private strings only
 UTF-16 and UTF-32 encodings; strings shorter than 7 characters are skipped there, because
 random compressed bytes could match them by chance).
 
+Speed (2026-12-01; a release's ~10 GB of packages took about an hour before, at ~4 MB/s):
+  * no case-insensitive regex on raw bytes (the slow part): each chunk is ASCII-lowercased once
+    (bytes.lower) and searched with a plain alternation of the lowercased needles; a private
+    string that contains another one (every path contains your user or folder name) is left
+    out, since finding the shorter one is enough. About 35x faster on one core.
+  * the package files are scanned in parallel worker processes (--workers, default: CPU count,
+    at most 8), largest first;
+  * a cache (dist\.privacy_cache.json, never published) remembers files that were clean with
+    the same rules (same private strings): a file whose size and modification time haven't
+    changed isn't read again, so after e.g. --redo_core only the core pack is scanned.
+
 make_release.py runs this automatically and refuses to print the publish commands if
 anything is found.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 import zipfile
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -32,6 +46,11 @@ TEXT_SUFFIXES = {".py", ".md", ".txt", ".json", ".bat", ".ps1", ".cfg", ".toml",
                  ".gitignore", ".csv", ".html"}
 ALWAYS_SKIP_DIRS = {".git", "__pycache__", "dist", "data", "runtime"}
 MIN_BINARY_LEN = 7
+BINARY_ENCODINGS = ("utf-8", "utf-16-le", "utf-32-le")
+CHUNK = 32 << 20                          # per read; a worker holds about 3 chunks in memory
+PARALLEL_MIN_BYTES = 256 << 20           # below this, scanning in one process is quicker
+CACHE_NAME = ".privacy_cache.json"
+RULES_VERSION = 2                         # part of the cache key: bump when the binary rules change
 _GENERIC_TEXT = [
     ("absolute Windows path", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:\\(?=[^\s\"'`<>|*?]{2})")),
     ("home-folder path", re.compile(r"(?<![A-Za-z0-9])/(?:home|Users)/[A-Za-z0-9_.-]+")),
@@ -65,18 +84,58 @@ def private_strings(cfg: dict | None = None) -> list[str]:
     return sorted(variants, key=len, reverse=True)
 
 
+def binary_needles(strings: list[str]) -> list[bytes]:
+    """The byte patterns searched for in binary data, ASCII-lowercased (matched against
+    ASCII-lowercased data, which is the same as a case-insensitive search of the ASCII letters).
+    A string that contains a shorter eligible one is left out: wherever it occurs, the shorter
+    one does too."""
+    def fold(x: str) -> str:                                  # ASCII-only lowercase, like bytes.lower
+        return x.encode("utf-8").lower().decode("utf-8")
+
+    eligible = sorted({fold(x) for x in strings if len(x) >= MIN_BINARY_LEN}, key=len)
+    minimal: list[str] = []
+    for x in eligible:
+        if not any(t in x for t in minimal):
+            minimal.append(x)
+    # a fixed order (longest first, then bytewise): the cache key hashes this list, and a set's order changes
+    # from one Python process to the next
+    return sorted({x.encode(enc).lower() for x in minimal for enc in BINARY_ENCODINGS}, key=lambda b: (-len(b), b))
+
+
+def scan_stream(fh, needles: list[bytes], chunk: int = CHUNK) -> int | None:
+    """Byte offset of the first needle found in the stream (None: clean). The chunk is
+    ASCII-lowercased once and searched with one case-SENSITIVE alternation of the (lowercased)
+    needles: measured 0.35 s per 64 MB for 18 needles, against 0.5 s for 18 separate finds and
+    16 s for the old case-insensitive regex on the raw bytes."""
+    if not needles:
+        return None
+    rx = re.compile(b"|".join(re.escape(nd) for nd in needles))
+    overlap = max(len(nd) for nd in needles) - 1
+    tail, offset = b"", 0                     # offset: position in the file of the start of `block`
+    while True:
+        block = fh.read(chunk)
+        if not block:
+            return None
+        data = (tail + block).lower()
+        m = rx.search(data)
+        if m:
+            return offset - len(tail) + m.start()
+        tail = data[-overlap:] if overlap > 0 else b""
+        offset += len(block)
+
+
+def _scan_file_job(args) -> tuple[str, int | None]:
+    path, needles = args
+    with open(path, "rb") as fh:
+        return path, scan_stream(fh, needles)
+
+
 class Checker:
     def __init__(self, strings: list[str]):
         self.strings = strings
         self.findings: list[str] = []
         self._text_re = re.compile("|".join(re.escape(s) for s in strings), re.IGNORECASE) if strings else None
-        long_ = [s for s in strings if len(s) >= MIN_BINARY_LEN]
-        pats = []
-        for s in long_:
-            for enc in ("utf-8", "utf-16-le", "utf-32-le"):
-                pats.append(re.escape(s.encode(enc)))
-        self._bin_re = re.compile(b"|".join(pats), re.IGNORECASE) if pats else None
-        self._overlap = max((len(s) for s in long_), default=1) * 4
+        self.needles = binary_needles(strings)
 
     def text(self, name: str, text: str):
         if self._text_re:
@@ -90,22 +149,37 @@ class Checker:
         line = text.count("\n", 0, m.start()) + 1
         self.findings.append(f"{name}:{line}: {label}: {m.group(0)!r}")
 
-    def binary_stream(self, name: str, fh, chunk: int = 64 << 20):
-        if self._bin_re is None:
+    def binary_stream(self, name: str, fh, chunk: int = CHUNK):
+        self._binary_result(name, scan_stream(fh, self.needles, chunk))
+
+    def _binary_result(self, name: str, pos: int | None):
+        if pos is not None:
+            self.findings.append(f"{name}: private string in binary data near byte {pos:,}")
+
+    def binary_files(self, files: list[tuple[str, Path]], workers: int | None = None, cache: "ScanCache | None" = None):
+        """Scan binary files, in parallel worker processes when there's enough data; files the
+        cache knows as clean (same size, modification time and rules) are skipped."""
+        todo = []
+        for name, p in files:
+            if cache is not None and cache.clean(p):
+                continue
+            todo.append((name, Path(p)))
+        if not todo or not self.needles:
             return
-        tail = b""
-        offset = 0
-        while True:
-            block = fh.read(chunk)
-            if not block:
-                break
-            data = tail + block
-            m = self._bin_re.search(data)
-            if m:
-                self.findings.append(f"{name}: private string in binary data near byte {offset - len(tail) + m.start():,}")
-                return
-            tail = data[-self._overlap:]
-            offset += len(block)
+        todo.sort(key=lambda t: t[1].stat().st_size, reverse=True)       # largest first: better balance
+        total = sum(p.stat().st_size for _, p in todo)
+        workers = min(len(todo), workers or min(os.cpu_count() or 1, 8))
+        names = {str(p): name for name, p in todo}
+        jobs = [(str(p), self.needles) for _, p in todo]
+        if workers > 1 and total >= PARALLEL_MIN_BYTES:
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(_scan_file_job, jobs))
+        else:
+            results = [_scan_file_job(j) for j in jobs]
+        for path, pos in results:
+            self._binary_result(names[path], pos)
+            if pos is None and cache is not None:
+                cache.mark_clean(Path(path))
 
     def path(self, p: Path, display: str | None = None):
         display = display or str(p.name)
@@ -127,6 +201,44 @@ class Checker:
                 else:
                     with z.open(info) as fh:
                         self.binary_stream(name, fh)
+
+
+class ScanCache:
+    """Files found clean before, keyed by full path, with size, modification time and a hash of
+    the rules (the needles): change any of them and the file is scanned again. Kept in dist
+    (never published); holds no private strings, only file paths and hashes."""
+
+    def __init__(self, path: Path, needles: list[bytes]):
+        self.path = Path(path)
+        self.rules = hashlib.sha256(repr((RULES_VERSION, MIN_BINARY_LEN, needles)).encode()).hexdigest()[:16]
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            self.entries = data["files"] if data.get("rules") == self.rules else {}
+        except (OSError, ValueError, KeyError, TypeError):
+            self.entries = {}
+
+    @staticmethod
+    def _stamp(p: Path) -> list[int]:
+        st = p.stat()
+        return [st.st_size, st.st_mtime_ns]
+
+    def clean(self, p: Path) -> bool:
+        try:
+            return self.entries.get(str(Path(p).resolve())) == self._stamp(Path(p))
+        except OSError:
+            return False
+
+    def mark_clean(self, p: Path):
+        self.entries[str(Path(p).resolve())] = self._stamp(Path(p))
+
+    def save(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"rules": self.rules, "files": self.entries}), encoding="utf-8")
+            tmp.replace(self.path)
+        except OSError:
+            pass
 
 
 def is_text_name(name: str) -> bool:
@@ -156,8 +268,11 @@ def repository_files(root: Path = REPO_ROOT) -> list[Path]:
 
 
 def check(release_dir: Path | None = None, package_dirs=(), source_root: Path | None = REPO_ROOT,
-          strings: list[str] | None = None) -> list[str]:
+          strings: list[str] | None = None, workers: int | None = None, cache_path: Path | None = None,
+          verbose: bool = False) -> list[str]:
+    t0 = time.time()
     c = Checker(private_strings() if strings is None else strings)
+    cache = ScanCache(cache_path, c.needles) if cache_path is not None else None
     if source_root is not None:
         for p in repository_files(source_root):
             c.path(p, f"source/{p.relative_to(source_root).as_posix()}")
@@ -167,18 +282,39 @@ def check(release_dir: Path | None = None, package_dirs=(), source_root: Path | 
                 c.zip(p)                                   # the app zip (packages are checked unzipped below)
             elif p.suffix in (".json", ".md"):
                 c.path(p, f"release/{p.name}")
+    binaries = []
     for d in package_dirs:
         d = Path(d)
         if (d / "manifest.json").exists():
             c.path(d / "manifest.json", f"{d.name}/manifest.json")
             for name in json.loads((d / "manifest.json").read_text(encoding="utf-8"))["files"]:
-                c.path(d / name, f"{d.name}/{name}")
+                if is_text_name(name):
+                    c.path(d / name, f"{d.name}/{name}")
+                else:
+                    binaries.append((f"{d.name}/{name}", d / name))
+    n_cached = sum(1 for _, p in binaries if cache is not None and cache.clean(p))
+    c.binary_files(binaries, workers, cache)
+    if cache is not None:
+        cache.save()
+    if verbose:
+        size = sum(p.stat().st_size for _, p in binaries)
+        print(f"privacy check: {len(binaries)} package files ({size / 2**30:,.1f} GB; {n_cached} unchanged since "
+              f"they were last found clean, skipped) in {time.time() - t0:.0f} s")
     return c.findings
 
 
 def main(argv=None):
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--workers", type=int, help="parallel worker processes for the package files "
+                                                 "(default: CPU count, at most 8)")
+    ap.add_argument("--no_cache", action="store_true", help="scan every file again, even unchanged clean ones")
+    args = ap.parse_args(argv)
     dist = REPO_ROOT / "dist"
-    findings = check(dist / "release", [dist / "base", dist / "expansion"])
+    pkg = [d for d in (dist / "base").glob("*") if d.is_dir() and d.name != "_work"] if (dist / "base").is_dir() else []
+    findings = check(dist / "release", pkg + [dist / "importer"], workers=args.workers,
+                     cache_path=None if args.no_cache else dist / CACHE_NAME, verbose=True)
     if findings:
         print("PRIVATE INFORMATION FOUND:\n  " + "\n  ".join(findings))
         sys.exit(1)

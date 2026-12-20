@@ -1,8 +1,9 @@
-"""Import .osu / .osz files into the complementary chart database (expansion pack).
+"""Import .osu / .osz files into the complementary chart database (needs the importer pack).
 
 .osu -> BO values (fixed parser) -> congregal note features (intended strainer
-formula) -> normalized with the expansion pack's mean/std -> NumPy note subnet
--> per-note slope/bias per mod combination -> ChartDB.
+formula) -> normalized with the importer pack's mean/std -> NumPy note subnet
+-> per-note values (skill.NoteParams: slope_a, slope_b, bias_a, bias_b) per mod
+combination -> ChartDB.
 """
 from __future__ import annotations
 
@@ -88,8 +89,8 @@ def chart_info(chart, osu) -> dict:
                 file_name=chart.file_name)
 
 
-class ExpansionModel:
-    """note_net.npz of the expansion pack: weights + normalization + ids."""
+class ImporterModel:
+    """note_net.npz of the importer pack: weights + normalization + ids."""
 
     def __init__(self, path):
         from .notenet import NoteNet
@@ -102,7 +103,7 @@ class ExpansionModel:
         self.pipeline_version = cfg.get("pipeline_version", PIPELINE_VERSION)
 
     def compute_variants(self, osu_bytes: bytes, file_name: str, mods_list, batch: int = 6, progress=None):
-        """-> (chart, osu, {mods: (slope, bias)}). Raises NotTaikoError etc.
+        """-> (chart, osu, {mods: NoteParams}). Raises NotTaikoError etc.
         progress(done, total, mods): called after each mod combination (then one
         combination is computed at a time, so the progress bar moves for each)."""
         osu = parse_osu_bytes(osu_bytes, file_name)
@@ -119,9 +120,9 @@ class ExpansionModel:
             group = mods_list[i:i + batch]
             x = np.stack([((parts.features(m).astype(np.float64) - self.mean) / self.std).astype(np.float32)
                           for m in group])
-            slope, bias = self.net.forward(x)
+            params = self.net.forward(x)
             for j, m in enumerate(group):
-                out[m] = (slope[j], bias[j])
+                out[m] = params[j]
                 if progress is not None:
                     progress(len(out), len(mods_list), m)
         return chart, osu, out
@@ -138,7 +139,7 @@ def _iter_osu_payloads(path: Path):
         yield path.name, path.read_bytes(), path.name
 
 
-def import_files(paths, db: ChartDB, model: ExpansionModel, mods_list, progress=None,
+def import_files(paths, db: ChartDB, model: ImporterModel, mods_list, progress=None,
                  cancelled=lambda: False) -> ImportSummary:
     """Import .osu/.osz files. progress(fraction, text) is called as files are processed."""
     summary = ImportSummary()
@@ -223,13 +224,18 @@ def change_chart_mods(db: ChartDB, model, chart_id: int, add=(), remove=(), prog
     return {"added": added, "removed": len(remove)}
 
 
-def recompute_all(db: ChartDB, model: ExpansionModel, progress=None, cancelled=lambda: False) -> tuple[int, int]:
+def recompute_all(db: ChartDB, model: ImporterModel, progress=None, cancelled=lambda: False) -> tuple[int, int]:
     """Recompute every imported chart from its stored .osu with the installed model
-    (after a model change). Keeps each chart's mod selection."""
+    (after a model change). Keeps each chart's mod selection. Also upgrades a database in
+    the old format (accuracy-only model); the database counts as recomputed (new model id,
+    new format) only if this wasn't cancelled."""
     ids = [r[0] for r in db.conn.execute("SELECT chart_id FROM charts ORDER BY chart_id")]
     ok = failed = 0
+    db.upgrading = db.outdated
+    cancel = False
     for i, cid in enumerate(ids):
         if cancelled():
+            cancel = True
             break
         raw = db.osu_bytes(cid)
         mods = db.mods_of(cid)
@@ -249,8 +255,14 @@ def recompute_all(db: ChartDB, model: ExpansionModel, progress=None, cancelled=l
             ok += 1
         except Exception:                                                  # noqa: BLE001 - report and continue
             failed += 1
+            if db.upgrading:               # its old-format values can't be read any more
+                db.conn.execute("DELETE FROM variants WHERE chart_id = ?", (cid,))
         if progress:
             progress((i + 1) / max(len(ids), 1), info.get("title") or "")
-    db.set_meta(model_id=model.model_id, pipeline_version=model.pipeline_version)
+    db.upgrading = False
+    if not cancel:
+        db.set_meta(model_id=model.model_id, pipeline_version=model.pipeline_version)
+        if db.outdated:
+            db.finish_upgrade()
     db.commit()
     return ok, failed

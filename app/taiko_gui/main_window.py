@@ -66,15 +66,16 @@ class MainWindow(QMainWindow):
         has_base = self.state.has_base
         self.tabs.setTabEnabled(0, has_base)
         self.tabs.setTabEnabled(1, has_base)
-        status = "ready" if has_base else "the base database isn't installed yet"
+        status = "ready" if has_base else "the ranked charts aren't installed yet"
         self.statusBar().showMessage(status)
 
     def start(self):
         """Called once the window is shown: route to the right tab and ask for the pp rank if needed."""
         if not self.state.has_base:
             self.tabs.setCurrentWidget(self.updates)
-            QMessageBox.information(self, "welcome", "to start, download the base database "
-                                    "('check for updates', then 'download base database').")
+            QMessageBox.information(self, "welcome", "to start, download the ranked charts: press 'check for "
+                                    "updates', tick the mod combinations you play (the 8 common ones are ticked "
+                                    "by default; 'all' ticks all 36), then press 'download / update selected'.")
             return
         self.tabs.setCurrentWidget(self.recommend)
         self.ask_rank()

@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRegularExpression, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QPalette, QPen, QRegularExpressionValidator
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QPushButton, QStyle, QStyledItemDelegate, QToolTip,
                                QVBoxLayout, QWidget)
 
-from taiko_core.app_state import chart_label
+import numpy as np
+
 from taiko_core.mods import DT, EZ, FL, HD, HR, HT, MOD_COMBINATIONS, mods_label
+from taiko_core.skill import ImpossiblePlay
 
 DIM_NAMES = ["α", "β", "γ", "δ", "ε"]
 
@@ -37,18 +39,66 @@ def skill_text(q: float, dq: float | None, point_size: float) -> str:
             f"&nbsp;{format_change(dq)}</span>")
 
 
+def format_star_change(ds: float) -> str:
+    """Change of a neo ★ value: '+0.12★', '−0.05★', '±0.00★'."""
+    v = round(ds, 2)
+    if v == 0:
+        return "±0.00★"
+    return f"+{v:.2f}★" if v > 0 else f"−{-v:.2f}★"
+
+
+def star_skill_text(star: float, dstar: float | None, point_size: float) -> str:
+    """'5.23★' plus, if known, the change since the previous estimate (like skill_text)."""
+    main = f"{star:.2f}★"
+    if dstar is None:
+        return main
+    small = max(point_size * 0.6, 7.0)
+    return (f"{main}<span style='font-size:{small:.1f}pt; font-weight:normal; color:gray;'>"
+            f"&nbsp;{format_star_change(dstar)}</span>")
+
+
+SKILL_TITLES = {
+    "percentiles": "your skill (percentile among all plays by the top 10,000 players)",
+    "stars": "your skill (neo ★: a player with this skill in every dimension would miss about 2% of the notes on "
+             "charts of about this neo ★)",
+}
+SKILL_TIPS = {
+    "percentiles": "each skill dimension as a percentile: the share of all plays by the top 10,000 players made "
+                   "with a lower skill in that dimension",
+    "stars": "each skill dimension on the neo ★ scale: a player whose five skills were all at this level would "
+             "be expected to hit 98% of the notes (miss about 2%) on charts of about this neo ★. the scale is "
+             "matched to osu!'s star ratings (ranked charts sorted by the skill they need to hit 98% of the notes "
+             "and by star rating)",
+}
+
+
 class SkillPanel(QGroupBox):
+    """The current skill, per dimension, as neo ★ (default) or percentiles; the heading line has
+    the toggle between the two next to it (the choice is remembered)."""
+    DISPLAY_ITEMS = (("neo ★ (star rating-like scale)", "stars"), ("percentiles", "percentiles"))
+
     def __init__(self, state, parent=None):
-        super().__init__("your skill (percentile among all plays by the top 10,000 players)", parent)
+        super().__init__("", parent)
         self.state = state
         lay = QGridLayout(self)
+        top = QHBoxLayout()                       # the heading, with the display toggle next to it
+        self.heading = QLabel(SKILL_TITLES["percentiles"])
+        top.addWidget(self.heading)
+        top.addStretch()
+        top.addWidget(QLabel("show as:"))
+        self.display = QComboBox()
+        for text, mode in self.DISPLAY_ITEMS:
+            self.display.addItem(text, mode)
+        self.display.setToolTip("how your skill dimensions are shown (remembered)")
+        top.addWidget(self.display)
+        lay.addLayout(top, 0, 0, 1, len(DIM_NAMES))
         self.labels = []
         for i, name in enumerate(DIM_NAMES):
             head = QLabel(name)
             hf = head.font()
             hf.setPointSize(hf.pointSize() + 2)
             head.setFont(hf)
-            lay.addWidget(head, 0, i, alignment=Qt.AlignCenter)
+            lay.addWidget(head, 1, i, alignment=Qt.AlignCenter)
             lab = QLabel("-")
             lab.setAlignment(Qt.AlignCenter)
             lab.setTextFormat(Qt.RichText)
@@ -56,14 +106,33 @@ class SkillPanel(QGroupBox):
             f.setPointSize(f.pointSize() + 4)
             f.setBold(True)
             lab.setFont(f)
-            lay.addWidget(lab, 1, i)
+            lay.addWidget(lab, 2, i)
             self.labels.append(lab)
         self.note = QLabel("")
         self.note.setStyleSheet("color: gray")
-        lay.addWidget(self.note, 2, 0, 1, len(DIM_NAMES))
+        lay.addWidget(self.note, 3, 0, 1, len(DIM_NAMES))
+        self.display.currentIndexChanged.connect(self._display_changed)
+        self.refresh()
+
+    def _display_changed(self, _i):
+        mode = self.display.currentData()
+        if mode and mode != self.state.skill_display and (mode != "stars" or self.state.star_scale is not None):
+            self.state.set_skill_display(mode)
         self.refresh()
 
     def refresh(self):
+        mode = self.state.skill_display if self.state.has_base else "percentiles"
+        has_scale = self.state.has_base and self.state.star_scale is not None
+        self.display.blockSignals(True)
+        self.display.setCurrentIndex(self.display.findData(mode))
+        self.display.setEnabled(has_scale)
+        self.display.setToolTip("how your skill dimensions are shown (remembered)" if has_scale else
+                                "the installed chart data has no neo ★ scale, so skills are shown as percentiles "
+                                "(downloading the core again restores it)")
+        self.display.blockSignals(False)
+        self.heading.setText(SKILL_TITLES[mode])
+        for lab in self.labels:
+            lab.setToolTip(SKILL_TIPS[mode])
         cur = self.state.current_skill() if self.state.has_base else None
         if cur is None:
             for lab in self.labels:
@@ -71,8 +140,16 @@ class SkillPanel(QGroupBox):
             self.note.setText("no skill estimate yet")
             return
         change = cur.get("change")
-        for k, (lab, q) in enumerate(zip(self.labels, cur["quantiles"])):
-            lab.setText(skill_text(q, None if change is None else change[k], lab.font().pointSizeF()))
+        qs = np.asarray(cur["quantiles"], np.float64)
+        if mode == "stars":
+            stars = np.atleast_1d(self.state.neo_star(qs))
+            prev = None if change is None else np.atleast_1d(self.state.neo_star(qs - np.asarray(change)))
+            for k, lab in enumerate(self.labels):
+                lab.setText(star_skill_text(float(stars[k]), None if prev is None else float(stars[k] - prev[k]),
+                                            lab.font().pointSizeF()))
+        else:
+            for k, (lab, q) in enumerate(zip(self.labels, qs)):
+                lab.setText(skill_text(q, None if change is None else change[k], lab.font().pointSizeF()))
         how = "from your pp rank" if cur["method"] == "rank" else f"from your last {cur['n_plays']} plays"
         since = "; small numbers: change since the previous estimate" if change is not None else ""
         self.note.setText(f"estimated {how} ({cur['created_at']}){since}")
@@ -192,13 +269,31 @@ def check_typed_accuracy(text: str) -> tuple[float, str | None]:
     return v, None
 
 
+def parse_misses(text: str):
+    """'3' -> 3; '' -> None; raises ValueError for anything but a whole number >= 0."""
+    t = text.strip()
+    if not t:
+        return None
+    if not (t.isascii() and t.isdigit()):
+        raise ValueError("the miss count must be a whole number, 0 or more")
+    return int(t)
+
+
+MISSES_VALIDATOR = r"^\s*\d{0,7}\s*$"
+INVALID_ROLE = Qt.UserRole + 7          # a table cell holding an impossible value (drawn red)
+
+
 class EditableCellDelegate(QStyledItemDelegate):
     """Draws a cell as an input box (lighter fill, frame) with a 'type here!' placeholder
-    when empty; the placeholder is only painted, never part of the cell's text."""
+    when empty; the placeholder is only painted, never part of the cell's text. A cell
+    whose INVALID_ROLE data is true is filled light red. formatter: applied to the typed
+    text when it is stored (accuracy shorthand by default)."""
     PLACEHOLDER = "type here!"
+    INVALID_FILL = QColor(255, 200, 200)
 
-    @staticmethod
-    def fill_color(palette: QPalette) -> QColor:
+    def fill_color(self, palette: QPalette, invalid: bool = False) -> QColor:
+        if invalid:
+            return self.INVALID_FILL
         base = palette.color(QPalette.Base)
         if base.lightness() < 128:                       # dark theme: a lighter grey
             return base.lighter(250)
@@ -211,12 +306,13 @@ class EditableCellDelegate(QStyledItemDelegate):
         r = option.rect.adjusted(3, 2, -3, -2)
         painter.save()
         painter.setRenderHint(painter.RenderHint.Antialiasing, True)
-        painter.setBrush(self.fill_color(pal))
-        painter.setPen(QPen(pal.color(QPalette.Highlight), 1))
+        invalid = bool(index.data(INVALID_ROLE))
+        fill = self.fill_color(pal, invalid)
+        painter.setBrush(fill)
+        painter.setPen(QPen(QColor(200, 30, 30) if invalid else pal.color(QPalette.Highlight), 1))
         painter.drawRoundedRect(r, 3, 3)
         text = index.data(Qt.DisplayRole) or ""
         f = painter.font()
-        fill = self.fill_color(pal)
         if text:
             painter.setPen(QColor(20, 20, 20) if fill.lightness() >= 128 else pal.color(QPalette.Text))
         else:
@@ -227,8 +323,10 @@ class EditableCellDelegate(QStyledItemDelegate):
         painter.drawText(r, Qt.AlignCenter, text)
         painter.restore()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, formatter=format_accuracy_shorthand, validator: str | None = None):
         super().__init__(parent)
+        self.formatter = formatter
+        self.validator = validator
         self.open_editor: QLineEdit | None = None
         self._watcher = _OutsideClickWatcher(self)
         app = QApplication.instance()
@@ -240,6 +338,8 @@ class EditableCellDelegate(QStyledItemDelegate):
         if isinstance(ed, QLineEdit):
             ed.setPlaceholderText(self.PLACEHOLDER)
             ed.setAlignment(Qt.AlignCenter)
+            if self.validator:
+                ed.setValidator(QRegularExpressionValidator(QRegularExpression(self.validator), ed))
             self.open_editor = ed
             ed.destroyed.connect(lambda _o=None: setattr(self, "open_editor", None))
         return ed
@@ -255,7 +355,7 @@ class EditableCellDelegate(QStyledItemDelegate):
 
     def setModelData(self, editor, model, index):
         if isinstance(editor, QLineEdit):
-            model.setData(index, format_accuracy_shorthand(editor.text()), Qt.EditRole)
+            model.setData(index, self.formatter(editor.text()), Qt.EditRole)
         else:
             super().setModelData(editor, model, index)
 
@@ -283,14 +383,17 @@ class _OutsideClickWatcher(QObject):
 
 
 
-def picker_label(ref, info: dict) -> str:
-    """'Artist - Title [Diff] (ranked #123) mapped by Someone' for the add-play list."""
+def picker_label(ref, info: dict, state=None) -> str:
+    """'Artist - Title [Diff] (ranked #123) mapped by Someone' for the add-play list (artist and
+    title in Unicode when the player prefers it)."""
+    from taiko_core.app_state import chart_label
     if ref.source == "base":
         ident = f"ranked #{info.get('beatmap_id')}"
     else:
         ident = f"imported {(info.get('file_md5') or '')[:10]}"
     mapper = f" mapped by {info['creator']}" if info.get("creator") else ""
-    return f"{chart_label(info)} ({ident}){mapper}"
+    label = state.label(info) if state is not None else chart_label(info)
+    return f"{label} ({ident}){mapper}"
 
 
 class ChartSearchDialog(QDialog):
@@ -342,11 +445,11 @@ class ChartSearchDialog(QDialog):
             has = self.mods in self.state.db(ref.source).mods_of(ref.chart_id)
             (ok if has else missing).append((ref, info))
         for ref, info in ok:
-            item = QListWidgetItem(picker_label(ref, info))
+            item = QListWidgetItem(picker_label(ref, info, self.state))
             item.setData(Qt.UserRole, ref)
             self.results.addItem(item)
         for ref, info in missing:                                   # always below the usable ones
-            item = QListWidgetItem(picker_label(ref, info))
+            item = QListWidgetItem(picker_label(ref, info, self.state))
             item.setData(Qt.UserRole, None)
             item.setForeground(self.UNAVAILABLE)
             item.setFlags(Qt.ItemIsEnabled)                         # shown (with tooltip) but not selectable
@@ -370,9 +473,15 @@ class ChartSearchDialog(QDialog):
             self.accept()
 
 
+def warn_impossible(parent, e: ImpossiblePlay):
+    QMessageBox.warning(parent, "impossible play", f"{e}\n\ncheck the accuracy and the number of misses "
+                        "on your results screen.")
+
+
 class ChartPickerDialog(QDialog):
     """Search a chart (base: beatmap ID or words; imported: file hash or words), pick
-    mods and enter the accuracy."""
+    mods and enter the accuracy and the number of misses (checked against the chart's
+    note count: every combination must be possible)."""
 
     def __init__(self, state, parent=None, title="add a play"):
         super().__init__(parent)
@@ -399,12 +508,18 @@ class ChartPickerDialog(QDialog):
         self.acc.setPlaceholderText("e.g. 97.25")
         self.acc.setValidator(QRegularExpressionValidator(QRegularExpression(r"^\s*\d{0,9}([.,]\d{0,6})?\s*%?\s*$")))
         self.acc.setMaximumWidth(160)
+        self.misses = QLineEdit()
+        self.misses.setPlaceholderText("e.g. 3")
+        self.misses.setValidator(QRegularExpressionValidator(QRegularExpression(MISSES_VALIDATOR)))
+        self.misses.setMaximumWidth(160)
         self.accepted_accuracy: float | None = None          # 0..1, set when OK is accepted
+        self.accepted_misses: int | None = None
         mods_box = QVBoxLayout()
         mods_box.addWidget(self.mod_row)
         mods_box.addWidget(self.mods_note)
         form.addRow("mods", mods_box)
         form.addRow("accuracy", self.acc)
+        form.addRow("misses", self.misses)
         lay.addLayout(form)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         lay.addWidget(buttons)
@@ -420,7 +535,7 @@ class ChartPickerDialog(QDialog):
     def search(self):
         self.results.clear()
         for ref, info in self.state.search(self.query.text()):
-            item = QListWidgetItem(picker_label(ref, info))
+            item = QListWidgetItem(picker_label(ref, info, self.state))
             item.setData(Qt.UserRole, ref)
             self.results.addItem(item)
         if self.results.count() == 0:
@@ -473,13 +588,31 @@ class ChartPickerDialog(QDialog):
             QMessageBox.warning(self, "accuracy", str(e) if "accuracy" in str(e) else "that isn't a valid accuracy")
             self.acc.setFocus()
             return
+        try:
+            misses = parse_misses(self.misses.text())
+        except ValueError as e:
+            misses, bad = None, str(e)
+        else:
+            bad = "type the number of misses (0 if you missed none)" if misses is None else None
+        if bad:
+            QMessageBox.warning(self, "misses", bad)
+            self.misses.setFocus()
+            return
         if suggestion is not None:
             if not self.confirm_accuracy(suggestion):
                 self.acc.setFocus()
                 self.acc.selectAll()
                 return                                       # back to the window to fix it
             self.acc.setText(suggestion)
-        self.accepted_accuracy = round(value / 100.0, 8)
+        accuracy = round(value / 100.0, 8)
+        try:
+            self.state.check_play(self.current_ref(), accuracy, misses)
+        except ImpossiblePlay as e:
+            warn_impossible(self, e)
+            self.acc.setFocus()
+            self.acc.selectAll()
+            return
+        self.accepted_accuracy, self.accepted_misses = accuracy, misses
         self.accept()
 
     def selection(self):
@@ -487,21 +620,25 @@ class ChartPickerDialog(QDialog):
         mods = self.mod_row.value()
         if ref is None or mods not in self.available:
             return None
-        return ref, mods, self.accepted_accuracy
+        return ref, mods, self.accepted_accuracy, self.accepted_misses
 
 
 class EditPlayDialog(QDialog):
-    """Change a recorded play: its mod combination (checkboxes) and accuracy. Only
-    combinations the chart has in the database can be chosen (when the chart is found)."""
+    """Change a recorded play: its mod combination (checkboxes), accuracy and misses. Only
+    combinations the chart has in the database can be chosen, and accuracy and misses must
+    be possible on it (when the chart is found). A play entered before miss counts existed
+    has an empty miss count: it is left out of the skill until one is typed."""
 
     def __init__(self, state, play: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("edit play")
         self.state, self.play = state, play
         ref = state.resolve_play(play)
+        self.ref = ref
         self.available = list(state.db(ref.source).mods_of(ref.chart_id)) if ref is not None else None
         lay = QVBoxLayout(self)
-        title = QLabel(play.get("label") or "")
+        info = state.chart_info(ref) if ref is not None else None
+        title = QLabel((state.label(info) if info else None) or play.get("label") or "")
         title.setWordWrap(True)
         tf = title.font()
         tf.setBold(True)
@@ -519,7 +656,18 @@ class EditPlayDialog(QDialog):
         self.acc.setValidator(QRegularExpressionValidator(QRegularExpression(r"^\s*\d{0,9}([.,]\d{0,6})?\s*%?\s*$")))
         self.acc.setMaximumWidth(160)
         form.addRow("accuracy (%)", self.acc)
+        self.misses = QLineEdit("" if play.get("misses") is None else str(play["misses"]))
+        self.misses.setPlaceholderText("not entered yet")
+        self.misses.setValidator(QRegularExpressionValidator(QRegularExpression(MISSES_VALIDATOR)))
+        self.misses.setMaximumWidth(160)
+        form.addRow("misses", self.misses)
         lay.addLayout(form)
+        if play.get("misses") is None:
+            old = QLabel("this play was entered without its number of misses, so it isn't used for your skill. "
+                         "type the misses to include it.")
+            old.setWordWrap(True)
+            old.setStyleSheet("color: gray")
+            lay.addWidget(old)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.ok_button = buttons.button(QDialogButtonBox.Ok)
         lay.addWidget(buttons)
@@ -528,6 +676,7 @@ class EditPlayDialog(QDialog):
         self.mod_row.changed.connect(self.update_ok)
         self.result_mods: int | None = None
         self.result_accuracy: float | None = None
+        self.result_misses: int | None = None
         self.update_ok()
         self.resize(560, self.sizeHint().height())
 
@@ -563,14 +712,33 @@ class EditPlayDialog(QDialog):
             QMessageBox.warning(self, "accuracy", str(e) if "accuracy" in str(e) else "that isn't a valid accuracy")
             self.acc.setFocus()
             return
+        try:
+            misses = parse_misses(self.misses.text())
+        except ValueError as e:
+            QMessageBox.warning(self, "misses", str(e))
+            self.misses.setFocus()
+            return
+        if misses is None and self.play.get("misses") is not None:
+            QMessageBox.warning(self, "misses", "type the number of misses (0 if you missed none)")
+            self.misses.setFocus()
+            return
         if suggestion is not None:
             if not self.confirm_accuracy(suggestion):
                 self.acc.setFocus()
                 self.acc.selectAll()
                 return
             self.acc.setText(suggestion)
+        accuracy = round(value / 100.0, 8)
+        if misses is not None and self.ref is not None:
+            try:
+                self.state.check_play(self.ref, accuracy, misses)
+            except ImpossiblePlay as e:
+                warn_impossible(self, e)
+                self.acc.setFocus()
+                return
         self.result_mods = self.mod_row.value()
-        self.result_accuracy = round(value / 100.0, 8)
+        self.result_accuracy = accuracy
+        self.result_misses = misses
         self.accept()
 
 
@@ -590,7 +758,7 @@ class ChartModsDialog(QDialog):
         lay.addWidget(title)
         note = QLabel("checked = computed. check combinations to compute them, uncheck to remove them."
                       + ("" if can_compute else "\nnew combinations can't be computed right now (the matching "
-                                                "expansion pack isn't installed); you can still remove some."))
+                                                "importer pack isn't installed); you can still remove some."))
         note.setWordWrap(True)
         note.setStyleSheet("color: gray")
         lay.addWidget(note)

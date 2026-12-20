@@ -1,14 +1,16 @@
 r"""Package everything for a GitHub release and print the gh commands to publish it.
 
-    python make_release.py --tag v0.1.0 --app_version 0.1.0 ^
-        [--base ..\dist\base] [--expansion ..\dist\expansion] [--previous old_versions.json]
+    python make_release.py --tag v0.3.0 --app_version 0.3.0 ^
+        [--base ..\dist\base] [--importer ..\dist\importer] [--previous old_versions.json]
 
 Creates in --out (default ..\dist\release):
     osu-taiko-recommender-<app_version>.zip   the application (unzip, run Install.bat)
-    taiko_base_<version>.zip[.001 ...]        base package (split into parts if > --part_mb)
-    taiko_expansion_<version>.zip[...]        expansion pack
+    taiko_core_<version>.zip                  core pack: chart list + skill table
+    taiko_mods_<LABEL>_<version>.zip          one per mod combination (NM, HD, ..., EZ)
+    taiko_importer_<version>.zip              importer pack (split into parts if > --part_mb)
     versions.json                             what the app reads to find downloads
     release_notes.md                          text for the GitHub release page
+--base is the folder build_base_package.py wrote (one subfolder per package).
 
 A package you didn't rebuild can be carried over from the previous release's
 versions.json with --previous (its URLs keep pointing to the older release, so it
@@ -67,8 +69,12 @@ def package_entry(folder, kind, out, repo, tag, part_bytes):
     whole_sha, size = C.sha256_file(zip_path), zip_path.stat().st_size
     parts = split(zip_path, part_bytes)
     url = f"https://github.com/{repo}/releases/download/{tag}/"
+    if manifest.get("model_format") != C.MODEL_FORMAT:
+        raise SystemExit(f"error: {folder} holds an old-model package (no model_format {C.MODEL_FORMAT}); "
+                         "rebuild it from a great/ok/miss checkpoint")
     return {"version": manifest["version"], "model_id": manifest["model_id"],
-            "pipeline_version": manifest.get("pipeline_version"), "size": size, "sha256": whole_sha,
+            "pipeline_version": manifest.get("pipeline_version"), "model_format": manifest["model_format"],
+            "size": size, "sha256": whole_sha,
             "parts": [{"url": url + p.name, "size": p.stat().st_size, "sha256": C.sha256_file(p)} for p in parts]}
 
 
@@ -98,6 +104,22 @@ def zip_app(out: Path, app_version: str, repo: str) -> Path:
     return target
 
 
+def package_folders(base: str | None, importer: str | None) -> dict[str, Path]:
+    """kind -> built package folder."""
+    from taiko_core import packages
+
+    out = {}
+    if base:
+        for kind in [packages.CORE] + list(packages.MOD_KINDS):
+            if (Path(base) / kind / "manifest.json").exists():
+                out[kind] = Path(base) / kind
+        if packages.CORE not in out:
+            raise SystemExit(f"error: {base} has no finished core package ({base}/core/manifest.json)")
+    if importer:
+        out[packages.IMPORTER] = Path(importer)
+    return out
+
+
 def release_notes(versions: dict, app_zip: Path) -> str:
     lines = [f"## {APP_NAME} {versions['app']['version']}", "",
              f"**Install:** download `{app_zip.name}`, unzip it anywhere, and run `Install.bat` inside the "
@@ -106,41 +128,77 @@ def release_notes(versions: dict, app_zip: Path) -> str:
              "itself from the 'downloads & updates' tab.", "",
              "**Update:** unzip the new version over the old folder and run `Install.bat` again. "
              "Your data (the `data` folder) is kept.", ""]
-    for kind, label in (("base", "base database"), ("expansion", "expansion pack (optional, for importing charts)")):
-        if kind in versions:
-            e = versions[kind]
-            lines.append(f"- {label}: version {e['version']}, {e['size'] / 2**20:,.0f} MB, model `{e['model_id']}`")
+    from taiko_core import packages
+
+    for kind, e in versions.get("packages", {}).items():
+        lines.append(f"- {packages.package_title(kind)}: version {e['version']}, {e['size'] / 2**20:,.0f} MB, "
+                     f"model `{e['model_id']}`")
     lines += ["", f"_{C.ATTRIBUTION}_", ""]
     return "\n".join(lines)
 
 
-def gh_instructions(out: Path, repo: str, tag: str, app_version: str, files: list[Path]) -> str:
+def gh_instructions(out: Path, repo: str, tag: str, app_version: str, files: list[Path], draft: bool = False) -> str:
     q = lambda s: f'"{s}"'                                    # noqa: E731
+    title = q(f"{APP_NAME} {app_version}")
+    upload = [f"     cd /d {q(out)}",
+              f"     gh release create {tag} --repo {repo} --title {title} --notes-file release_notes.md "
+              + ("--draft ^" if draft else "--latest ^")]
+    for i, f in enumerate(files):
+        upload.append(f"       {q(f.name)}" + (" ^" if i < len(files) - 1 else ""))
+    upload += ["",
+               "   If the upload is interrupted, add the missing files to the existing release with:",
+               f"     gh release upload {tag} --repo {repo} --clobber <file> [<file> ...]"]
+    if not draft:
+        lines = [
+            "",
+            "=" * 78,
+            "PUBLISH THIS RELEASE (Windows command prompt, with git and gh installed):",
+            "",
+            "1. Commit and push the source code (from the repository folder):",
+            *git_setup.instructions(repo, tag),
+            "",
+            "2. Create the release and upload the files (one command, may take a while for large files):",
+            *upload,
+            "",
+            "3. Check it:",
+            f"     gh release view {tag} --repo {repo}",
+            "   The app finds the release through 'releases/latest', so this release must be the latest one.",
+            "   While the repository is private, test the app's downloads with a token (see RELEASING.md):",
+            "     for /f %t in ('gh auth token') do set OTR_GITHUB_TOKEN=%t",
+            "   (To test a release before anyone else can see it, build it with --draft instead.)",
+            "=" * 78,
+        ]
+        return "\n".join(lines)
     lines = [
         "",
         "=" * 78,
-        "PUBLISH THIS RELEASE (Windows command prompt, with git and gh installed):",
+        "DRAFT RELEASE: only you (accounts that can push to the repository) can see it. Users keep",
+        "getting the current latest release until step 4. (Windows command prompt, git and gh installed.)",
         "",
-        "1. Commit and push the source code (from the repository folder):",
+        "1. Create the draft release and upload the files (one command, may take a while for large files):",
+        *upload,
+        f"   Check it: gh release view {tag} --repo {repo}   (it must say draft)",
+        "",
+        f"2. Test the app against the draft: unzip {APP_ASSET}-{app_version}.zip (in this folder) into a test",
+        "   folder, run Install.bat there,",
+        "   then start the app from a command prompt with (in a .bat file write %%t instead of %t):",
+        "     cd /d \"<test folder>\"",
+        "     for /f %t in ('gh auth token') do set OTR_GITHUB_TOKEN=%t",
+        f"     set OTR_TEST_RELEASE={tag}",
+        "     \"osu!taiko recommender.bat\"",
+        f"   'downloads & updates' then says: developer mode ... from test release {tag}.",
+        "   To fix something: change it, build again with --draft, delete the draft with",
+        f"     gh release delete {tag} --repo {repo} --yes",
+        "   and repeat step 1 (or replace single files with gh release upload --clobber).",
+        "",
+        "3. When it works, commit and push the source code (from the repository folder), so that the",
+        "   tag created in step 4 points at this code:",
         *git_setup.instructions(repo, tag),
         "",
-        "2. Create the release and upload the files (one command, may take a while for large files):",
-        f"     cd /d {q(out)}",
-        f"     gh release create {tag} --repo {repo} --title {q(f'{APP_NAME} {app_version}')} "
-        f"--notes-file release_notes.md --latest ^",
-    ]
-    for i, f in enumerate(files):
-        lines.append(f"       {q(f.name)}" + (" ^" if i < len(files) - 1 else ""))
-    lines += [
-        "",
-        "   If the upload is interrupted, add the missing files to the existing release with:",
-        f"     gh release upload {tag} --repo {repo} --clobber <file> [<file> ...]",
-        "",
-        "3. Check it:",
-        f"     gh release view {tag} --repo {repo}",
-        "   The app finds the release through 'releases/latest', so this release must be the latest one.",
-        "   While the repository is private, test the app's downloads with a token (see RELEASING.md):",
-        "     for /f %t in ('gh auth token') do set OTR_GITHUB_TOKEN=%t",
+        "4. Make it public and the latest release (this creates the tag on the current main branch):",
+        f"     gh release edit {tag} --repo {repo} --draft=false --latest",
+        "   Then check as a normal user: a NEW command prompt without OTR_GITHUB_TOKEN / OTR_TEST_RELEASE,",
+        "   start the app and press 'check for updates'.",
         "=" * 78,
     ]
     return "\n".join(lines)
@@ -151,11 +209,13 @@ def main(argv=None):
     ap.add_argument("--repo", default=DEFAULT_REPO, help="GitHub repository, owner/name")
     ap.add_argument("--tag", required=True, help="release tag you will create, e.g. v0.1.0")
     ap.add_argument("--app_version", required=True)
-    ap.add_argument("--base", help="built base package folder")
-    ap.add_argument("--expansion", help="built expansion pack folder")
+    ap.add_argument("--base", help="folder with the built core and mod packages (build_base_package.py --out)")
+    ap.add_argument("--importer", help="built importer pack folder")
     ap.add_argument("--previous", help="previous versions.json, to carry over packages not rebuilt")
     ap.add_argument("--out", default=str(C.HERE.parent / "dist" / "release"))
     ap.add_argument("--part_mb", type=int, default=1900, help="split zips larger than this (GitHub limit: 2 GiB)")
+    ap.add_argument("--draft", action="store_true",
+                    help="print the commands for a draft release (test it with OTR_TEST_RELEASE, then make it public)")
     ap.add_argument("--skip_source_check", action="store_true", help=argparse.SUPPRESS)   # tests only
     args = ap.parse_args(argv)
 
@@ -164,16 +224,30 @@ def main(argv=None):
         shutil.rmtree(out)
     out.mkdir(parents=True)
     prev = json.loads(Path(args.previous).read_text(encoding="utf-8")) if args.previous else {}
-    versions = {"format": 1,
-                "app": {"version": args.app_version, "url": f"https://github.com/{args.repo}/releases/tag/{args.tag}"}}
+    from taiko_core import packages
+
+    versions = {"format": 2,
+                "app": {"version": args.app_version, "url": f"https://github.com/{args.repo}/releases/tag/{args.tag}"},
+                "packages": {}}
     part_bytes = args.part_mb * 2**20
-    for kind, folder in (("base", args.base), ("expansion", args.expansion)):
-        if folder:
-            versions[kind] = package_entry(folder, kind, out, args.repo, args.tag, part_bytes)
-        elif kind in prev:
-            versions[kind] = prev[kind]
-    if "base" in versions and "expansion" in versions and versions["base"]["model_id"] != versions["expansion"]["model_id"]:
-        raise SystemExit("error: base and expansion packages come from different models")
+    folders = package_folders(args.base, args.importer)
+    prev_pk = (prev.get("packages") or {}) if prev else {}
+    for kind in packages.all_kinds():
+        if kind in folders:
+            versions["packages"][kind] = package_entry(folders[kind], kind, out, args.repo, args.tag, part_bytes)
+        elif kind in prev_pk:
+            if prev_pk[kind].get("model_format") != C.MODEL_FORMAT:
+                raise SystemExit(f"error: the previous {kind} package is for an older app version; build it again")
+            versions["packages"][kind] = prev_pk[kind]
+    pk = versions["packages"]
+    if len({e["model_id"] for e in pk.values()}) > 1:
+        raise SystemExit("error: the packages come from different models: " +
+                         ", ".join(f"{k} {e['model_id']}" for k, e in pk.items()))
+    core_v = pk.get(packages.CORE, {}).get("version")
+    stale = [k for k in pk if k in packages.MOD_KINDS and pk[k]["version"] != core_v]
+    if stale:
+        raise SystemExit(f"error: {', '.join(stale)} have another version than the core ({core_v}); they must come "
+                         "from the same build")
     app_zip = zip_app(out, args.app_version, args.repo)
     (out / "versions.json").write_text(json.dumps(versions, indent=2), encoding="utf-8")
     (out / "release_notes.md").write_text(release_notes(versions, app_zip), encoding="utf-8")
@@ -181,8 +255,9 @@ def main(argv=None):
     import privacy_check
 
     print("checking that nothing private is in the source code or the release files ...")
-    pkg_dirs = [d for d in (args.base, args.expansion) if d]
-    findings = privacy_check.check(out, pkg_dirs, None if args.skip_source_check else privacy_check.REPO_ROOT)
+    pkg_dirs = list(folders.values())
+    findings = privacy_check.check(out, pkg_dirs, None if args.skip_source_check else privacy_check.REPO_ROOT,
+                                   cache_path=out.parent / privacy_check.CACHE_NAME, verbose=True)
     if findings:
         print("\nPRIVATE INFORMATION FOUND - do not publish this release:\n  " + "\n  ".join(findings[:50]))
         print("\nRemove it (or, for a harmless false positive, adjust builder/local_paths.json) and run again.")
@@ -191,7 +266,7 @@ def main(argv=None):
     print(f"release files in {out}:")
     for p in uploads:
         print(f"  {p.name}  ({p.stat().st_size / 2**20:,.1f} MB)")
-    print(gh_instructions(out, args.repo, args.tag, args.app_version, uploads))
+    print(gh_instructions(out, args.repo, args.tag, args.app_version, uploads, draft=args.draft))
     return app_zip
 
 

@@ -3,8 +3,19 @@ from __future__ import annotations
 
 from .osu.taiko_bo import EZ, FL, HD, HR, HT, DT, MOD_COMBINATIONS, MOD_NAMES, mods_to_string  # noqa: F401
 
-# The base package ships these combinations: NM, HD, HR, DT, HDHR, HDDT, HT, EZ.
-BASE_MODS = [0, HD, HR, DT, HD | HR, HD | DT, HT, EZ]
+# The most played combinations: their ranked-chart packs are ticked by default in the downloader.
+COMMON_MODS = [0, HD, HR, DT, HD | HR, HD | DT, HT, EZ]
+
+
+def _mod_order(mods: int) -> tuple:
+    """Fewer mods first; then EZ, HD, HR, DT, HT, FL like the labels."""
+    bits = (EZ, HD, HR, DT, HT, FL)
+    return (bin(mods).count("1"), [0 if mods & b else 1 for b in bits])
+
+
+# Every combination has a ranked-chart pack (one per combination): the common ones first, then
+# the other 28 (36 in all: EZ/HR and DT/HT exclude each other).
+PACK_MODS = COMMON_MODS + sorted((m for m in MOD_COMBINATIONS if m not in COMMON_MODS), key=_mod_order)
 
 # Default selection for manual imports: every combination without FL.
 DEFAULT_IMPORT_MODS = [m for m in MOD_COMBINATIONS if not m & FL]

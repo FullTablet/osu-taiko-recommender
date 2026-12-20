@@ -5,7 +5,33 @@ import time
 import traceback
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QDialog, QLabel, QMessageBox, QProgressBar, QPushButton, QVBoxLayout
+
+LONG_RUN = 60                 # characters without a space after which a break may be inserted
+
+
+def breakable(text: str) -> str:
+    """Text a word-wrapping label can always wrap: very long runs without spaces (file names,
+    'Artist - Title [Version]' strings with no spaces) get zero-width break opportunities after
+    separators, so nothing is cut off at the window's edge."""
+    out = []
+    for line in text.split("\n"):
+        words = []
+        for w in line.split(" "):
+            if len(w) > LONG_RUN:
+                w = "".join(ch + ("\u200b" if ch in "-_./\\[]()" else "") for ch in w)
+                parts, run = [], ""
+                for ch in w:                    # still too long between separators: break every LONG_RUN
+                    run = "" if ch == "\u200b" else run + ch
+                    parts.append(ch)
+                    if len(run) >= LONG_RUN:
+                        parts.append("\u200b")
+                        run = ""
+                w = "".join(parts)
+            words.append(w)
+        out.append(" ".join(words))
+    return "\n".join(out)
 
 
 class ProgressDialog(QDialog):
@@ -36,7 +62,24 @@ class ProgressDialog(QDialog):
         self.bar.setValue(v)
 
     def setLabelText(self, text):
+        """Show the text in full: the window grows (never shrinks while the task runs, so it doesn't
+        jump around) up to most of the screen's width, and taller when the text wraps."""
+        text = breakable(text)
+        if text == self.label.text():
+            return
         self.label.setText(text)
+        fm = self.label.fontMetrics()
+        widest = max((fm.horizontalAdvance(line.replace("\u200b", "")) for line in text.split("\n")), default=0)
+        margins = self.layout().contentsMargins()
+        screen = (self.screen() or QGuiApplication.primaryScreen()).availableGeometry()
+        want = min(widest + margins.left() + margins.right() + 24, int(screen.width() * 0.8))
+        if want > self.width():
+            self.resize(want, self.height())
+        self.layout().activate()
+        need_h = self.layout().totalHeightForWidth(self.width()) if self.layout().hasHeightForWidth() \
+            else self.sizeHint().height()
+        if need_h > self.height():
+            self.resize(self.width(), need_h)
 
     def reject(self):          # Esc does nothing while working
         pass

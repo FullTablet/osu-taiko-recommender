@@ -3,30 +3,76 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 APP_DIR = HERE.parent / "app"
-CLAUDE_DIR = HERE.parent.parent
-for p in (APP_DIR, CLAUDE_DIR / "difficulty_nn", CLAUDE_DIR / "taiko_pipeline"):
+CODE_ENV = "OTR_CODE_DIR"
+
+
+def find_code_dir() -> Path:
+    """The folder holding difficulty_nn and taiko_pipeline (taiko_app itself can live elsewhere):
+    the OTR_CODE_DIR environment variable, else "code_dir" in builder/local_paths.json (private,
+    ignored by git), else the folder that contains taiko_app -- the first of these that really
+    contains difficulty_nn (if none does, the first one given, for the error message)."""
+    candidates = []
+    env = os.environ.get(CODE_ENV, "").strip()
+    if env:
+        candidates.append(Path(env))
+    try:
+        cfg = json.loads((HERE / "local_paths.json").read_text(encoding="utf-8"))["paths"]
+        if cfg.get("code_dir") and not str(cfg["code_dir"]).startswith("<"):
+            candidates.append(Path(cfg["code_dir"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    candidates.append(HERE.parent.parent)
+    return next((c for c in candidates if (c / "difficulty_nn").is_dir()), candidates[0])
+
+
+CODE_DIR = find_code_dir()
+CLAUDE_DIR = CODE_DIR                   # (old name)
+for p in (APP_DIR, CODE_DIR / "difficulty_nn", CODE_DIR / "taiko_pipeline"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+
+def missing_code_message() -> str:
+    missing = [n for n in ("difficulty_nn", "taiko_pipeline") if not (CODE_DIR / n).is_dir()]
+    if not missing:
+        return ""
+    return (f"error: {' and '.join(missing)} not found in {CODE_DIR}. Set \"code_dir\" in "
+            f"builder/local_paths.json to the folder that contains difficulty_nn and taiko_pipeline "
+            f"(or the environment variable {CODE_ENV}).")
+
 from taiko_core.importer import PIPELINE_VERSION  # noqa: E402
-from taiko_core.packages import ATTRIBUTION  # noqa: E402,F401
+from taiko_core.packages import ATTRIBUTION, MODEL_FORMAT  # noqa: E402,F401
 
 SUBNET_PREFIX = "object_subnet."
 
 
+OLD_HEAD_MESSAGE = ("this checkpoint has the old accuracy-only head; the app needs the great/ok/miss model. "
+                    "Convert it with difficulty_nn/convert_to_judgments.py (and train it a while) first: "
+                    "see HOW_TO_TRAIN.md")
+
+
+def checkpoint_is_judgments(ckpt) -> bool:
+    return bool(ckpt["config"].get("judgments", False))
+
+
 def load_checkpoint_model(path, device="cpu"):
-    """-> (DifficultyModel in eval mode, checkpoint dict)."""
+    """-> (DifficultyModel in eval mode, checkpoint dict). Refuses old-head checkpoints."""
     import torch
-    from model import DifficultyModel, ModelConfig
+    if missing_code_message():
+        raise SystemExit(missing_code_message())
+    from model import DifficultyModel, config_from_checkpoint
 
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
-    cfg = ModelConfig(**ckpt["config"])
+    if not checkpoint_is_judgments(ckpt):
+        raise SystemExit(f"error: {OLD_HEAD_MESSAGE}")
+    cfg = config_from_checkpoint(ckpt)
     model = DifficultyModel(cfg)
     model.load_state_dict(ckpt["model"])
     model.eval().to(device)
@@ -77,7 +123,7 @@ def sha256_file(path) -> str:
 
 def write_manifest(folder: Path, package: str, version: str, model_id: str, files: list[str], extra=None) -> dict:
     m = {"package": package, "version": version, "model_id": model_id, "pipeline_version": PIPELINE_VERSION,
-         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+         "model_format": MODEL_FORMAT, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
          "files": {f: {"size": (folder / f).stat().st_size, "sha256": sha256_file(folder / f)} for f in files}}
     if extra:
         m.update(extra)

@@ -1,5 +1,6 @@
-"""Chart details window: header, per-note expected accuracy curve, and expected accuracy
-and skill priorities for every mod combination of the chart."""
+"""Chart details window: header, per-note curves of the expected accuracy and of the miss
+chance, and expected accuracy, expected misses and skill priorities for every mod
+combination of the chart."""
 from __future__ import annotations
 
 import math
@@ -14,6 +15,9 @@ from taiko_core.curve import colors, curve_stats
 from taiko_core.recommend import DIMENSIONS
 
 from .widgets import link_button
+
+FC_COL_TIP = "chance of a full combo (no miss) with your current skill"
+SS_COL_TIP = "chance of an SS (every note great) with your current skill"
 
 
 def _pct(q: float, digits: int = 2) -> str:
@@ -31,13 +35,15 @@ def nice_ticks(lo: float, hi: float, n: int = 5) -> list[float]:
 
 
 class NoteCurve(QWidget):
-    """Smoothed per-note expected accuracy, coloured by distance to the mean."""
+    """Smoothed per-note values, coloured by distance to the mean. kind 'accuracy': expected
+    accuracy (low = red = hard); kind 'miss': miss chance (high = red = hard)."""
     MARGIN = (64, 14, 14, 36)            # left, top, right, bottom
 
-    def __init__(self, per_note, parent=None):
+    def __init__(self, per_note, parent=None, kind: str = "accuracy"):
         super().__init__(parent)
+        self.kind = kind
         self.set_data(per_note)
-        self.setMinimumHeight(260)
+        self.setMinimumHeight(190)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
 
@@ -46,7 +52,8 @@ class NoteCurve(QWidget):
         st = curve_stats(per_note)
         self.y = st["smoothed"]
         self.mean, self.sd = st["mean"], st["sd"]
-        self.cols = [QColor(*c) for c in colors(st["z"])]
+        # red always marks the hard parts: low accuracy, or a high miss chance
+        self.cols = [QColor(*c) for c in colors(-st["z"] if self.kind == "miss" else st["z"])]
         self.n = len(self.y)
         lo, hi = (float(self.y.min()), float(self.y.max())) if self.n else (0.0, 1.0)
         lo, hi = min(lo, self.mean - 2 * self.sd), max(hi, self.mean + 2 * self.sd)
@@ -97,8 +104,9 @@ class NoteCurve(QWidget):
                 p.drawText(QRectF(pt.x() - 40, rect.bottom() + 3, 80, 16), Qt.AlignHCenter | Qt.AlignTop, f"{v:,.0f}")
         p.drawText(QRectF(rect.left(), rect.bottom() + 18, rect.width(), 16), Qt.AlignHCenter | Qt.AlignTop, "note")
         # mean and +-2 sd
-        for v, c in ((self.mean - 2 * self.sd, QColor(220, 40, 40)), (self.mean, QColor(text)),
-                     (self.mean + 2 * self.sd, QColor(40, 90, 230))):
+        low, high = (QColor(40, 90, 230), QColor(220, 40, 40)) if self.kind == "miss" else \
+            (QColor(220, 40, 40), QColor(40, 90, 230))
+        for v, c in ((self.mean - 2 * self.sd, low), (self.mean, QColor(text)), (self.mean + 2 * self.sd, high)):
             if self.lo <= v <= self.hi:
                 c.setAlpha(150)
                 pen = QPen(c, 1, Qt.DashLine)
@@ -126,11 +134,13 @@ class NoteCurve(QWidget):
             return
         i = int(round((event.position().x() - rect.left()) / rect.width() * (self.n - 1)))
         i = min(max(i, 0), self.n - 1)
-        QToolTip.showText(event.globalPosition().toPoint(),
-                          f"note {i + 1:,}: {_pct(self.raw[i])} expected", self)
+        what = "miss chance" if self.kind == "miss" else "expected"
+        QToolTip.showText(event.globalPosition().toPoint(), f"note {i + 1:,}: {_pct(self.raw[i])} {what}", self)
 
 
 class ChartDetailsDialog(QDialog):
+    N_VALUE_COLS = 7 + len(DIMENSIONS)          # mods, ★, neo ★, accuracy, misses, FC, SS, α–ε
+
     def __init__(self, details: dict, parent=None, on_add=None):
         """on_add(mods): called by the 'add to list' buttons (the window then closes)."""
         super().__init__(parent)
@@ -153,24 +163,47 @@ class ChartDetailsDialog(QDialog):
         lay.addWidget(self.sub)
         self.curve = NoteCurve(details["per_note"])
         lay.addWidget(self.curve, 3)
+        self.sub_miss = QLabel()
+        self.sub_miss.setWordWrap(True)
+        self.sub_miss.setStyleSheet("color: gray")
+        lay.addWidget(self.sub_miss)
+        self.miss_curve = NoteCurve(details["per_note_miss"], kind="miss")
+        lay.addWidget(self.miss_curve, 3)
 
-        lay.addWidget(QLabel(f"every mod combination in the database: expected accuracy with your current skill, "
-                             f"and how much each skill matters for reaching {_pct(details['target'])} "
+        lay.addWidget(QLabel(f"every mod combination in the database: expected accuracy and misses with your current "
+                             f"skill, and how much each skill matters for reaching {_pct(details['target'])} "
                              "(the target accuracy in your settings)"))
         rows = details["rows"]
-        self.table = QTableWidget(len(rows), 4 + len(DIMENSIONS))
-        self.table.setHorizontalHeaderLabels(["mods", "expected accuracy"] + DIMENSIONS + ["plot", "add to list"])
+        self.table = QTableWidget(len(rows), self.N_VALUE_COLS + 2)
+        self.table.setHorizontalHeaderLabels(["mods", "★", "neo ★", "expected accuracy", "expected misses",
+                                              "FC probability", "SS probability"] + DIMENSIONS + ["plot", "add to list"])
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionMode(QAbstractItemView.NoSelection)
         self.table.setFocusPolicy(Qt.NoFocus)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for c in (1, 2, 3, 4, 5, 6):                       # long headers: never clipped
+            self.table.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        from .tabs import NEO_STAR_TIP, STAR_TIP, format_prob, mark_range, set_header_tips, star_items
+
+        set_header_tips(self.table, {1: STAR_TIP, 2: NEO_STAR_TIP, 5: FC_COL_TIP, 6: SS_COL_TIP})
+        imported = getattr(details.get("ref"), "source", "base") != "base"
         for i, r in enumerate(rows):
-            cells = [r["mods_label"], _pct(r["expected"])] + [_pct(x, 1) for x in r["priorities"]]
+            cells = ([r["mods_label"], "", "", _pct(r["expected"]), f"{r['expected_misses']:.1f}",
+                      format_prob(r["fc"]), format_prob(r["ss"])] + [_pct(x, 1) for x in r["priorities"]])
             for c, text in enumerate(cells):
                 it = QTableWidgetItem(text)
                 it.setTextAlignment(Qt.AlignCenter)
                 self.table.setItem(i, c, it)
+            star, neo = star_items(r, imported)
+            self.table.setItem(i, 1, star)
+            self.table.setItem(i, 2, neo)
+            inside = r.get("in_range", {})
+            self.table.item(i, 5).setToolTip(FC_COL_TIP)
+            self.table.item(i, 6).setToolTip(SS_COL_TIP)
+            for c, key, what in ((3, "acc", "expected accuracy"), (5, "fc", "FC probability"),
+                                 (6, "ss", "SS probability")):
+                mark_range(self.table.item(i, c), inside.get(key), what)
             btn = link_button("click here", f"show the plot for {r['mods_label']}",
                               lambda _c=False, m=r["mods"]: self.show_mods(m))
             self.table.setCellWidget(i, len(cells), btn)
@@ -183,7 +216,7 @@ class ChartDetailsDialog(QDialog):
              + sum(self.table.rowHeight(i) for i in range(len(rows))))
         self.table.setFixedHeight(min(h, 420))           # every row visible (scrolls past ~14 rows)
         lay.addWidget(self.table)
-        self.resize(980, min(320 + 120 + self.table.height(), 900))
+        self.resize(980, min(2 * 230 + 160 + self.table.height(), 1000))
         self.shown_mods = None
         self.show_mods(details["mods"])
 
@@ -196,21 +229,28 @@ class ChartDetailsDialog(QDialog):
         """Switch the header and the plot to another mod combination (bold row in the table)."""
         row = next((r for r in self.details["rows"] if r["mods"] == mods), None)
         per_note = row["per_note"] if row is not None else self.details["per_note"]
+        per_miss = row["per_note_miss"] if row is not None else self.details["per_note_miss"]
         header = row["header"] if row is not None else self.details["header"]
         self.shown_mods = mods
         self.head.setText(header)
         self.curve.set_data(per_note)
+        self.miss_curve.set_data(per_miss)
         self.sub.setText(f"expected accuracy on each note with your current skill ({len(per_note):,} notes, "
                          f"lightly smoothed). mean {_pct(self.curve.mean)}; colour: red = 2 standard deviations "
                          f"or more below the mean, yellow = near the mean, blue = 2 or more above "
                          f"(1 standard deviation = {self.curve.sd * 100:.2f} percentage points).")
+        self.sub_miss.setText(f"chance of missing each note (lightly smoothed). mean {_pct(self.miss_curve.mean)}, "
+                              f"{float(per_miss.sum()):.1f} expected misses in the chart; colour: red = 2 standard "
+                              f"deviations or more above the mean (more misses), blue = 2 or more below "
+                              f"(1 standard deviation = {self.miss_curve.sd * 100:.2f} percentage points).")
         for i, r in enumerate(self.details["rows"]):
-            for c in range(2 + len(DIMENSIONS)):
+            for c in range(self.N_VALUE_COLS):
                 it = self.table.item(i, c)
                 f = QFont(self.table.font())
                 f.setBold(r["mods"] == mods)
                 it.setFont(f)
-                it.setToolTip("shown in the plot" if r["mods"] == mods else "")
+                if c == 0:
+                    it.setToolTip("shown in the plot" if r["mods"] == mods else "")
 
 
 __all__ = ["ChartDetailsDialog", "NoteCurve", "nice_ticks"]

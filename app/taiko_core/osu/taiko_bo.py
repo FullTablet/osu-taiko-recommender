@@ -354,19 +354,32 @@ class ProcessedFile:
         return str(self.beatmap_id) if self.beatmap_id is not None else f"md5_{self.file_md5}"
 
 
+def filename_bid(file_name: str) -> int | None:
+    """'1000101.osu' -> 1000101 (data.ppy.sh's osu_files layout); None for other names."""
+    stem = os.path.splitext(os.path.basename(file_name))[0].strip()
+    return int(stem) if stem.isdigit() and int(stem) > 0 else None
+
+
 def resolve_bid_offline(chart: TaikoChart, bid_override: int | None = None):
-    """BID from override > file > numeric file name (no database needed).
-    Returns (bid or None, source or None)."""
-    bid, source = chart.beatmap_id_in_file, ("file" if chart.beatmap_id_in_file else None)
+    """BID from override > numeric file name > the file's BeatmapID line (no database needed).
+    Returns (bid or None, source or None).
+
+    A numeric file name wins over the BeatmapID line (decision of 2026-11-30): data.ppy.sh
+    names its files by beatmap ID, while the BeatmapID line can be stale -- e.g. 2662536.osu
+    (LOA2 [Oni]) says BeatmapID:2662533 (the set's Inner Oni), copied from another
+    difficulty. Trusting the line stored that file under the wrong ID and, in congregal.py,
+    replaced the real chart of that ID (16 files in the 2026-11-05 dump)."""
+    in_file = chart.beatmap_id_in_file
     if bid_override is not None:
-        if bid is not None and bid != bid_override:
-            warnings.warn(f"{chart.file_name}: file says BeatmapID {bid}, using override {bid_override}")
+        if in_file is not None and in_file != bid_override:
+            warnings.warn(f"{chart.file_name}: file says BeatmapID {in_file}, using override {bid_override}")
         return bid_override, "override"
-    if bid is None:
-        stem = os.path.splitext(chart.file_name)[0].strip()
-        if stem.isdigit() and int(stem) > 0:          # e.g. "1000101.osu" -> 1000101
-            return int(stem), "filename"
-    return bid, source
+    by_name = filename_bid(chart.file_name)
+    if by_name is not None:
+        if in_file is not None and in_file != by_name:
+            warnings.warn(f"{chart.file_name}: file says BeatmapID {in_file}; using {by_name} from the file name")
+        return by_name, "filename"
+    return in_file, ("file" if in_file else None)
 
 
 def record_metadata(chart: TaikoChart, db: BeatmapDB | None, bid, source):

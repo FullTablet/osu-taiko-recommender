@@ -31,7 +31,8 @@ def export(args):
     config = dict(window=cfg["window"], num_heads=cfg["num_heads"], num_layers=cfg["num_layers"],
                   skill_dim=cfg["skill_dim"], aa_dim=cfg["aa_dim"], object_feature_dim=cfg["object_feature_dim"],
                   feature_mean=list(map(float, mean)), feature_std=list(map(float, std)),
-                  model_id=model_id, pipeline_version=C.PIPELINE_VERSION, version=args.version)
+                  model_id=model_id, pipeline_version=C.PIPELINE_VERSION, version=args.version,
+                  judgments=True)                       # great/ok/miss head (NoteNet refuses packs without it)
     np.savez(out / "note_net.npz", config_json=np.array(json.dumps(config)), **params)
     manifest = C.write_manifest(out, "expansion", args.version, model_id, ["note_net.npz"])
     print(f"wrote {out / 'note_net.npz'} ({(out / 'note_net.npz').stat().st_size / 2**20:.1f} MB), model id {model_id}")
@@ -58,10 +59,11 @@ def export(args):
     with torch.no_grad():
         for x in tests:
             t_out = model.object_subnet(torch.from_numpy(x))
-            s_np, b_np = net.forward(x)
-            d = max(np.abs(t_out["slope"].numpy() - s_np).max(), np.abs(t_out["bias"].numpy() - b_np).max())
-            worst = max(worst, float(d))
-    print(f"NumPy vs PyTorch on {len(tests)} inputs: max |difference| in slope/bias = {worst:.2e}")
+            for j, p in enumerate(net.forward(x)):
+                for key in ("slope_a", "slope_b", "bias_a", "bias_b"):
+                    d = np.abs(t_out[key][j].numpy() - getattr(p, key)).max()
+                    worst = max(worst, float(d))
+    print(f"NumPy vs PyTorch on {len(tests)} inputs: max |difference| in slopes/biases = {worst:.2e}")
     tol = 1e-3 if args.dtype == "float32" else 5e-2
     if worst > tol:
         raise SystemExit(f"error: the NumPy note subnet differs from PyTorch by {worst:.2e} (> {tol})")

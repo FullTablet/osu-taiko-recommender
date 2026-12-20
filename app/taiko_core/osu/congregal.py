@@ -435,11 +435,12 @@ def process_file(task):
         except NotTaikoError as e:
             return {"status": "skip", "path": path, "msg": str(e)}
         bid, source = resolve_bid_offline(chart, bid_override)
+        file_bid = chart.beatmap_id_in_file
         # Drop the big arrays before sending the chart back to the main process.
         meta_chart = chart.__class__(**{**chart.__dict__, "circle_times": np.empty(0),
                                         "circle_colors": np.empty(0, np.int8),
                                         "timing_points": [], "timing_points_legacy": []})
-        result = {"status": "ok", "path": path, "bid": bid, "bid_source": source,
+        result = {"status": "ok", "path": path, "bid": bid, "bid_source": source, "file_bid": file_bid,
                   "md5": chart.file_md5, "legacy": legacy, "chart": meta_chart}
         try:
             result["parts"] = chart_parts(compute_bo_all(chart, legacy=legacy, mods_list=mods_list))
@@ -520,6 +521,8 @@ def main(argv=None) -> int:
     meta_db = BeatmapDB(args.db) if any(not f.lower().endswith(".npz") for f in files) else None
     ok = skipped = failed = rows = 0
     failed_files = []
+    seen_bids: dict = {}                     # beatmap ID -> (path, md5) stored in this run
+    duplicates = []
     t0 = last = time.time()
     try:
         for i, r in enumerate(_iter_results(tasks, args.workers), 1):
@@ -529,6 +532,9 @@ def main(argv=None) -> int:
                 skipped += 1
                 continue
             bid = r.get("bid")
+            if r.get("file_bid") is not None and bid is not None and r["file_bid"] != bid:
+                print(f"WARN  {name}: the file says BeatmapID {r['file_bid']}; stored as {bid} "
+                      f"({r.get('bid_source')})")
             if r.get("chart") is not None:  # .osu input: last BID fallback + metadata
                 bid, _ = record_metadata(r["chart"], meta_db, bid, r.get("bid_source"))
             if r["status"] == "fail":
@@ -538,6 +544,12 @@ def main(argv=None) -> int:
                 continue
             if bid is None:
                 print(f"WARN  {name}: no BeatmapID (file, name or override)")
+            elif bid in seen_bids and seen_bids[bid][1] != r["md5"]:
+                print(f"WARN  {name}: BeatmapID {bid} was already stored in this run from "
+                      f"{os.path.basename(seen_bids[bid][0])}; this file replaces it")
+                duplicates.append((bid, seen_bids[bid][0], r["path"]))
+            if bid is not None:
+                seen_bids[bid] = (r["path"], r["md5"])
             parts = r["parts"]
             if cdb is not None:
                 cdb.write_chart(bid, r["md5"], r["legacy"], parts)
@@ -561,6 +573,9 @@ def main(argv=None) -> int:
     dest = " + ".join(x for x in ((None if args.no_db else args.congregal_db), args.csv) if x)
     print(f"done in {time.time() - t0:.1f}s: {ok} files -> {rows} note rows in {dest}; "
           f"{skipped} not taiko, {failed} failed")
+    if duplicates:
+        print(f"WARNING: {len(duplicates)} beatmap ID(s) came from more than one file in this run; the last "
+              "file of each was kept (see the WARN lines above)")
     if failed_files:
         write_failed_list(args.failed_list, failed_files)
     return 1 if failed else 0
